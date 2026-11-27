@@ -1,0 +1,145 @@
+{
+  "specification": "## Goals\n- Let applications register handlers on an AppSyncResolver instance that turn exceptions raised while the resolver dispatches an AppSync event into a response. The mechanism follows the same idea as the exception-handler mechanism for HTTP resolvers.\n- When a handler matches, its return value becomes the entire result of the resolve entry point, for single and batch events alike.\n- Exceptions that no handler matches keep their current behavior.\n\n## Scope\nIn scope:\n- Registering handlers on AppSyncResolver for one exception class or for a list of exception classes.\n- Routing for: single synchronous resolvers; batch resolvers that are synchronous or asynchronous, in aggregate mode and in per-item mode with raise-on-error enabled; and dispatch-level failures (event decoding, a missing single resolver, a missing batch resolver, and an invalid aggregate batch response).\n\nOut of scope:\n- Async single resolvers. Exceptions that surface when their coroutine is awaited are not routed. This must be documented as unsupported.\n- Per-item failures in graceful mode (raise-on-error disabled). These are absorbed inside batch processing as empty values and never reach handlers.\n- The shared Router base class. It gets no registration method, no handler storage, and no handler merging in include_router.\n- Exceptions raised by a handler itself. They are not routed to handlers again.\n\n## Terminology\n- Dispatch: everything the resolve entry point does after it sets the lambda context references: decoding the event, choosing the single or batch path, and running resolvers.\n- Handled exception: an exception raised during dispatch whose concrete class, or one of its base classes, has a registered handler.\n- Aggregate batch: a batch resolver registered in aggregate mode. It is invoked once with the whole batch and must return a list when it returns normally.\n- Per-item batch: a batch resolver registered in non-aggregate mode. It is invoked once per event in the batch.\n- Raise-on-error mode: a per-item batch resolver with raise-on-error enabled. The first failing item ends the batch.\n- Graceful mode: a per-item batch resolver with raise-on-error disabled. Each failing item contributes an empty value (None) at its position.\n- Whole-response replacement: the handler's return value is returned as the result of the entry point, in place of the value or list the resolver would have produced.\n\n## Workflows\n1. Handlers are registered on an AppSyncResolver instance before events are resolved, typically at module import.\n2. The entry point sets the lambda context references as it does today, then runs dispatch inside a guarded region.\n3. Dispatch decodes the event. A list is a batch; anything else is a single event. The decoded event or events are stored as the current event state as today, and the matching single or batch path runs.\n4. No exception: the existing post-dispatch behavior runs (the context is cleared unless the response is a coroutine), and the response is returned.\n5. Exception inside the guarded region: look up a handler by the exception's concrete class, then by its base classes in method-resolution order. If one is found, call it with the exception instance and return its result immediately as whole-response replacement. On this path the post-dispatch context-clear step is skipped, matching the reference. If none is found, re-raise the original exception unchanged.\n6. Batch outcomes:\n   a. Aggregate: the resolver is called once with the whole batch. An exception from it is routed as in step 5. If it returns normally with a non-list value, the invalid-batch-response error is raised inside the guarded region and is routable like any other exception. Handler output is never checked against the list type.\n   b. Per-item, raise-on-error: items are processed in order. The first exception stops processing and is routed as in step 5, so the handler's value is the entire result.\n   c. Per-item, graceful, synchronous and asynchronous: each item failure is caught inside batch processing and yields an empty value at that item's position. Handlers are not invoked for these failures, and the batch returns a list.\n   d. Per-item, raise-on-error, asynchronous: all item coroutines run concurrently; the first exception that propagates is routed as in step 5.\n   e. No batch resolver found: the not-found error is raised inside the guarded region and is routable.\n7. Single synchronous resolver: a resolver exception, or a missing single resolver (a value error raised inside the guarded region), is routable.\n8. Single async resolver: the coroutine is returned to the caller before it runs, so its exceptions are not routed.\n\n## Data model\n- Each AppSyncResolver instance owns a mapping from exception class to handler callable. The mapping starts empty when the instance is constructed, after base initialization.\n- Keys are exception classes. Registering a class that already has a handler replaces that handler.\n- Registering a list of classes stores the same handler under each class in the list.\n- The mapping is per-instance state. The Router class-level state (current event, current batch event, lambda context) is unchanged.\n\n## API contracts\n- Registration: a method named exception_handler on AppSyncResolver. Input: one exception class, or a list of exception classes. Output: a decorator that registers the decorated callable for the given class or classes and returns that same callable unchanged.\n- Handler call: the handler is invoked with exactly one positional argument, the caught exception instance. Its return value becomes the entire result of the entry point. The return value is not validated, wrapped, or reshaped in any mode, including batch.\n- Lookup: a private method on AppSyncResolver that takes an exception type and returns the registered handler or nothing. It checks the type first, then its base types in method-resolution order, so the most specific registered class wins.\n- Handler exceptions propagate to the caller of the entry point.\n- Unchanged: the entry point's signature, the resolver, batch resolver, and async batch resolver registration methods, and the Router base's public surface. Exception registration is not exposed on Router.\n\n## Module architecture\n- All production changes are confined to the AppSyncResolver class in the AppSync module of the event handler package. No new module is created, and the graphql_appsync package is not changed.\n- Exception routing happens at exactly one place: the guarded region of the entry point, which wraps both the single and the batch branch. That boundary is the only place that looks up or calls handlers.\n- The single-resolver helper, the synchronous and asynchronous batch helpers, and the batch dispatch helper do not route exceptions or look up handlers. They keep their existing error policy. Graceful per-item handling stays in the batch helpers.\n- include_router merges resolvers exactly as it does today and does not merge handlers.\n\n## Implementation constraints\n- Resolver arguments must reach the user's resolver unchanged. Do not route resolver invocation through an intermediate helper that accepts the event's argument mapping as keyword pass-through alongside its own named parameters. A GraphQL argument whose name matches a helper parameter (for example one named func or self) must still work.\n- Do not add any name to the resolver invocation path that could collide with user-defined GraphQL argument names.\n- The aggregate list check applies only to the resolver's own return value. It must not be applied to, and must not reject, handler output.\n- Batch result shapes are unchanged. Handler output is never inserted into per-item results.\n- The registration decorator must not add public names beyond exception_handler.\n\n## Dependencies\n- No new third-party or internal dependencies and no new imports. The reference change uses only the module's existing imports.\n\n## Naming\n- Public: exception_handler.\n- Private: the per-instance mapping and the lookup method use the module's leading-underscore convention for internal state. The reference names are _exception_handlers and _lookup_exception_handler.\n- The registration parameter is named exc_class.\n\n## Error handling\n- Unmatched exceptions are re-raised unchanged, with the same type and original traceback. No new exception types are introduced.\n- Decoding failures and missing-resolver errors follow the same rule: routed if a handler matches, otherwise raised as today.\n- Exceptions raised by a handler are not routed again.\n- Graceful-mode per-item failures keep their existing debug logging and yield empty values; they do not raise.\n\n## Logging\n- Add no new log statements on the exception path. The reference adds none.\n- Do not read identifying attributes (such as a name) from handler callables for log messages. Some callables, such as partial objects, do not have them. An attribute read inside an eagerly evaluated log message on the handling path raises an error that replaces the handled outcome.\n\n## Documentation\n- Add a section titled Exception handling to the AppSync event handler documentation. Place it after the Split operations with Router section and before the Batch processing section.\n- Describe the decorator in general terms: it handles any Python exception and accepts one class or a list of classes. Do not state batch-specific outcomes in the docs.\n- Include the sample with the documentation's existing include mechanism, from a new example file in the existing GraphQL examples directory. The sample must not be inlined.\n- The sample highlights the handler registration through its return statement and the resolver definition line.\n- Add a warning admonition stating that exception handling is not supported for async single resolvers.\n\n## Reliability\n- A handled exception returns before the post-dispatch context-clear step, as in the reference. Unhandled exceptions leave context handling as it is today.\n- Items in graceful mode are isolated: one failing item does not change the results of other items.\n- In raise-on-error mode, processing stops at the first failing item, and the handler's value replaces the whole response.\n\n## Compatibility\n- With no handlers registered, every event shape behaves as it does today, including graceful and raise-on-error batch resolvers.\n- The Router base's public behavior and existing decorators are unchanged.\n- Async single resolvers behave as they do today.\n\n## Behavioral acceptance criteria\n1. A single synchronous resolver that raises a registered exception returns the handler's result.\n2. A single event naming a field with no resolver raises a value error; when a handler is registered for that class, the handler's result is returned.\n3. Per-item, raise-on-error, with a handler registered for the raised class: for a three-item batch in which every item raises, the handler's return value is the entire result, not a list.\n4. Per-item, graceful, with the same handler registered: the result is a list of three empty values, and the handler is not invoked.\n5. Aggregate synchronous batch whose resolver raises: a dict-returning handler's value is the result, and no invalid-batch-response error is raised.\n6. Aggregate batch resolver that returns a non-list with no exception: the invalid-batch-response error is raised when no handler matches it.\n7. Per-item, raise-on-error, asynchronous: the handler's value is the entire result.\n8. Per-item, graceful, asynchronous: each failing item yields an empty value, and no handler is invoked.\n9. A subclass of a registered class is handled by that class's handler. When both a base class and a subclass have handlers, the subclass's handler is used.\n10. An exception with no matching handler propagates unchanged.\n11. A handler that itself raises causes that exception to propagate.\n12. An exception from a single async resolver is not routed to a handler.\n13. Registering a list of classes routes each listed class to the same handler.\n14. The decorated name still refers to the original callable.\n15. A batch resolver that cannot be found raises the not-found error when no handler matches it; when a handler matches, the handler's result is the response.\n\n## Test requirements\n- Add the new tests to the existing AppSync test modules under tests/functional/event_handler/required_dependencies/appsync/. Batch cases go in the batch module and single cases go in the single module. Do not create a new test module.\n- Each new test uses the same GIVEN / WHEN / THEN comment markers used in those modules.\n- Cover at least acceptance criteria 1, 3, 4, 5, 6, 9, and 10, and criterion 7 for asynchronous batches.\n- Assert exact values: the handler's return value, and the three-empty-value list for graceful mode.\n- Existing batch and single tests must continue to pass.",
+  "edits": [
+    {
+      "category": "Purpose",
+      "subsection": "Goals",
+      "operation": "clarify",
+      "change": "Restate the goals as handled exceptions producing whole-response replacement for single and batch events, with unmatched exceptions unchanged. Replace the PR summary wording with feature goals.",
+      "hypothesis": "Addresses requirement_intent. The candidate treated the handler as a per-item substitute in raise-on-error batches and as a per-item value in graceful batches. Stating whole-response replacement as the goal fixes the intended contract."
+    },
+    {
+      "category": "Purpose",
+      "subsection": "Goals",
+      "operation": "remove",
+      "change": "Remove the PR-only content: the issue number, the Summary/Changes headings, the checklist, the breaking-change block, the acknowledgment, and the disclaimer. The reference diff contains none of these.",
+      "hypothesis": "These are process text, not feature behavior, and no reference evidence supports them. The one behavioral note they carried (async single resolvers unsupported) is preserved in Scope and Documentation, so no protection is lost."
+    },
+    {
+      "category": "Purpose",
+      "subsection": "Scope",
+      "operation": "add",
+      "change": "Add explicit in-scope and out-of-scope lists. In scope: single sync, batch sync and async in aggregate and raise-on-error modes, and dispatch-level failures. Out of scope: async single resolvers, graceful per-item failures, the Router base class and handler merging, and handler-raised exceptions.",
+      "hypothesis": "Addresses requirement_intent: the candidates left out async batch and dispatch-level errors, which the reference routes. It also addresses api_contract: run-05 added exception registration to the shared Router base, which the reference does not have."
+    },
+    {
+      "category": "Purpose",
+      "subsection": "Terminology",
+      "operation": "add",
+      "change": "Define dispatch, handled exception, aggregate batch, per-item batch, raise-on-error mode, graceful mode, and whole-response replacement.",
+      "hypothesis": "Addresses requirement_intent and api_contract. Several runs confused raise-on-error and graceful semantics: they invoked handlers in graceful mode and substituted per item in raise-on-error mode. Shared definitions prevent that confusion."
+    },
+    {
+      "category": "Behavior",
+      "subsection": "Workflows",
+      "operation": "add",
+      "change": "Describe the guarded region in the entry point as the only routing boundary, the lookup order, the immediate return on a handled exception (skipping the context-clear step), and the re-raise on no match. Add batch outcomes for aggregate, raise-on-error (sync and async), graceful (sync and async), and not-found batch resolvers, plus single-resolver outcomes and the unrouted single async case.",
+      "hypothesis": "Addresses api_contract, requirement_intent, and architectural_fit. The judge found batch results diverging from the reference and routing scattered across helpers. A single written sequence with per-mode outcomes gives the generator one correct flow to follow."
+    },
+    {
+      "category": "Data",
+      "subsection": "Data model",
+      "operation": "add",
+      "change": "Specify a per-instance mapping from exception class to handler, created empty after base initialization. Specify replacement on re-registration, list registration storing one handler under each class, and that Router class-level state is unchanged.",
+      "hypothesis": "Addresses extension_point_adherence. The reference stores handlers on the AppSyncResolver instance. Specifying this avoids a parallel registry in the Router base, which run-05 added."
+    },
+    {
+      "category": "Interfaces",
+      "subsection": "API contracts",
+      "operation": "clarify",
+      "change": "State the registration method name, its single-or-list input, and that its decorator returns the original callable. Add the handler call contract (one positional exception argument; return value becomes the entire result, with no validation or reshaping in any mode). Add the private lookup contract (type then base types in method-resolution order). State that Router exposes no exception registration and that handler exceptions propagate.",
+      "hypothesis": "Addresses api_contract. Candidates validated handler output as a batch list, which caused InvalidBatchResponse on dict results, and added a public registration method to Router that the reference does not expose."
+    },
+    {
+      "category": "Interfaces",
+      "subsection": "API contracts",
+      "operation": "remove",
+      "change": "Remove the PR 'User experience' code block and the inline sample code. Their usage pattern (register a ValueError handler returning a message, then resolve an event that raises) is restated in prose in the registration and handler-call contracts and in the Documentation section.",
+      "hypothesis": "The specification must contain no code. The usage behavior is preserved in prose, so nothing a generator needs is lost."
+    },
+    {
+      "category": "Architecture",
+      "subsection": "Module architecture",
+      "operation": "add",
+      "change": "Require one routing boundary: the guarded region of the entry point wrapping both single and batch branches. Forbid routing or handler lookup in the single-resolver helper, the batch helpers, and the batch dispatch helper. Keep graceful per-item handling in the batch helpers. Forbid merging handlers in include_router.",
+      "hypothesis": "Addresses architectural_fit. Run-02, run-04, run-05, run-07, and run-08 wrapped exception handling at helper call sites (single helper, aggregate, per-item, and async branches), which left resolve-level exceptions unrouted and changed batch result shapes. The reference keeps one boundary."
+    },
+    {
+      "category": "Architecture",
+      "subsection": "Implementation constraints",
+      "operation": "add",
+      "change": "Require that resolver arguments reach the user resolver unchanged. Forbid routing resolver invocation through a helper that takes the argument mapping as keyword pass-through alongside its own named parameters. Forbid names in the invocation path that could collide with user GraphQL argument names.",
+      "hypothesis": "Addresses abstraction_integrity and fixes a runtime failure. In the run-06 candidate, the helper _call_resolver_with_exception_handler takes func and self as named parameters and forwards the event's arguments as **kwargs. A GraphQL argument named func or self makes the call raise a multiple-values TypeError at dispatch. The reference calls the resolver directly, so no such helper is needed."
+    },
+    {
+      "category": "Architecture",
+      "subsection": "Implementation constraints",
+      "operation": "add",
+      "change": "State that the aggregate list check applies only to the resolver's own return value, and that handler output is never checked against the list type or inserted into per-item results.",
+      "hypothesis": "Addresses api_contract and requirement_intent. The judge found aggregate batches raising InvalidBatchResponse when a handler returned a dict, which the reference does not do."
+    },
+    {
+      "category": "Architecture",
+      "subsection": "Dependencies",
+      "operation": "add",
+      "change": "State that no new third-party or internal dependencies and no new imports are permitted.",
+      "hypothesis": "Keeps approved_dependencies passing. The reference adds no imports, so the constraint is explicit and blocks drift."
+    },
+    {
+      "category": "Conventions",
+      "subsection": "Naming",
+      "operation": "add",
+      "change": "Name the public registration method exception_handler, the private mapping and lookup following the module's underscore convention (_exception_handlers and _lookup_exception_handler), and the registration parameter exc_class.",
+      "hypothesis": "Addresses convention_fit and keeps the API name exact. The naming matches the reference, so the generator is not left to invent names."
+    },
+    {
+      "category": "Conventions",
+      "subsection": "Error handling",
+      "operation": "add",
+      "change": "Specify that unmatched exceptions are re-raised unchanged with their traceback, that no new exception types are introduced, that handler exceptions propagate without being routed again, and that decoding and missing-resolver errors follow the same rule.",
+      "hypothesis": "Addresses requirement_intent for unmatched and dispatch-level errors, which the judge found were not routed in several runs."
+    },
+    {
+      "category": "Conventions",
+      "subsection": "Logging",
+      "operation": "add",
+      "change": "Forbid new log statements on the exception path and forbid reading handler name attributes in log messages on that path.",
+      "hypothesis": "Fixes a runtime failure. In the run-06 candidate, the eagerly evaluated log message reads the handler's __name__ attribute inside the except block. Callables without that attribute (for example partial objects) raise AttributeError, which replaces the handled outcome. The reference logs nothing on this path."
+    },
+    {
+      "category": "Conventions",
+      "subsection": "Documentation",
+      "operation": "clarify",
+      "change": "Specify the section title, its position between Split operations with Router and Batch processing, the general description, the include of a new example file rather than inline code, the highlight of the handler registration through its return and the resolver definition line, and the warning that async single resolvers are unsupported. Forbid batch-specific outcome claims in the docs.",
+      "hypothesis": "Addresses convention_fit. Candidates inlined the sample instead of using the include mechanism used by every other section, used highlight lines that pointed at the wrong lines, and documented batch behavior that contradicts the reference."
+    },
+    {
+      "category": "Quality",
+      "subsection": "Reliability",
+      "operation": "add",
+      "change": "Specify that a handled exception returns before the post-dispatch context-clear step, that graceful-mode items are isolated, and that in raise-on-error mode processing stops at the first failure and the handler's value replaces the whole response.",
+      "hypothesis": "Addresses requirement_intent. These are reference control-flow details that generators otherwise change silently, such as clearing context on the handled path or continuing after a failure."
+    },
+    {
+      "category": "Compatibility",
+      "subsection": "Compatibility",
+      "operation": "add",
+      "change": "State that with no handlers registered, all event shapes behave as today, including graceful and raise-on-error batch resolvers, and that Router and existing decorators are unchanged.",
+      "hypothesis": "Prevents regressions. Candidates in several runs changed graceful batch results by calling handlers, which the reference never does, and the judge flagged this as a compatibility-visible change."
+    },
+    {
+      "category": "Acceptance",
+      "subsection": "Behavioral acceptance criteria",
+      "operation": "add",
+      "change": "Add fifteen testable criteria covering single routing, the missing-single-resolver case, raise-on-error batch whole-response replacement, graceful batch empty values with no handler call, aggregate dict-returning handlers, aggregate invalid-list errors when unmatched, asynchronous batch cases, subclass and most-specific-class matching, unmatched and handler-raised propagation, the unrouted async single case, list registration, the decorator returning the original callable, and the not-found batch case.",
+      "hypothesis": "Addresses requirement_intent. The judge's failures were all batch outcomes that were never stated as testable criteria, and the candidates' own tests asserted divergent results. Explicit values make each divergence checkable."
+    },
+    {
+      "category": "Acceptance",
+      "subsection": "Test requirements",
+      "operation": "clarify",
+      "change": "Require the new tests to go in the existing batch and single AppSync test modules, not a new module. Require GIVEN / WHEN / THEN markers, coverage of the named criteria, exact asserted values, and that existing tests still pass.",
+      "hypothesis": "Addresses convention_fit and requirement_intent. Candidates added a new test module without the GIVEN / WHEN / THEN structure used by the existing appsync tests, and added no batch tests, so the batch divergences were not caught."
+    }
+  ]
+}

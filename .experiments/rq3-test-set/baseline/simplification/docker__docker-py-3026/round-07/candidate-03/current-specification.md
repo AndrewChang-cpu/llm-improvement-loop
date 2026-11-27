@@ -1,0 +1,42 @@
+## Goals
+Add instance method `remove` to Image, delegating to the API client's low-level image removal operation.
+
+## Scope
+One Image method, its docstring, and one unit test. ImageCollection.remove and the low-level operation stay unchanged.
+
+## API contracts
+- Public instance method `remove` on Image. Parameters in order: force, then noprune. Each is an optional boolean defaulting to false, passable positionally or by keyword.
+- The low-level call always passes the identifier positionally and force and noprune by keyword, even at defaults.
+- Return the low-level return value unchanged.
+- Arguments outside the parameter list are rejected before any API call.
+
+## Module architecture
+- Place the method in the Image class between history and save.
+- Thin delegate through the API client, like other Image methods: no request building, response handling, or transport details.
+
+## Implementation constraints
+- Image.remove is the only removal route; add no bypassing path.
+- Do not copy the variadic forwarding of ImageCollection.remove.
+- No logic beyond delegation.
+
+## Dependencies
+No new imports, packages, or configuration.
+
+## Error handling
+Do not catch, wrap, or suppress errors, or validate beyond the parameter list.
+
+## Documentation
+- Docstring opens with a one-line summary, like the docker rmi command.
+- Args documents force and noprune as the low-level operation does. Raises lists the API error; Returns is optional.
+
+## Maintainability
+Keep the method flake8-clean.
+
+## Behavioral acceptance criteria
+- No arguments: one low-level call with the identifier and force and noprune both false, passed by keyword.
+- Setting force or noprune passes its value through; a single positional true sets force only.
+- A keyword other than force or noprune raises an argument error with no low-level call.
+- A server error from the low-level operation reaches the caller unchanged.
+
+## Test requirements
+Add one unit test to the Image test class after the history, save, and tag tests, asserting the no-argument criterion.

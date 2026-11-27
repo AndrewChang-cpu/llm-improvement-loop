@@ -433,6 +433,9 @@ def resume_settings(output, settings):
             "e0c2f5f51a7834a0168d99b95234fe37fd73add9fb07201fb455fd10d38faf75",
             "2248826d95a8e47debcc378d0235aeb85426b8e8332b63adc4e87e04ae4d7da2",
             "886ce80667915958b6bd08c07130168b3d9abfca86b9fe604dded07fef0046ac",
+            "fd35024c5aea9ab4dfccb7c472c7ae9d623d8240269ee02d2b27db998bac551f",
+            "8d4d22864e05d03664312c0c77b4e5c9964a4704efc94e19e790666ab04e5002",
+            "8673fe0f1a479fdbbe38680e3e19cf2ce2c44b4224d2bd85eb145fc5ff86168a",
         }
         if old.get("runner_sha256") in compatible:
             if "judge_effort" in current:
@@ -852,6 +855,9 @@ def run_task(task, output, agent, categories):
                   "code or execute another generator. Return the specification and edit explanations "
                   "only in the requested JSON response. Do not write, edit, or delete any files, "
                   "including specifications, feedback, and experiment artifacts.\n"
+                  # RQ3: specification-writing guidance derived from the other features' results.
+                  + (f"\nFollow this specification-writing guidance when revising:\n{task['editor_guidance']}\n"
+                     if task.get("editor_guidance") else "")
                   + json.dumps({"original": task["base"], "reference": task["reference"]}))
         rebuild = [] if (directory / "editing/complete.json").exists() else results
         with materialized(task, rebuild):
@@ -1081,6 +1087,8 @@ def main():
     parser.add_argument("--tests", action="store_true",
                         help="Install environments and run tests (generators and checks) for features "
                              "not started yet; by default no tests run")
+    parser.add_argument("--editor-guidance", type=Path,
+                        help="Markdown guidance the editor follows when revising (RQ3 skill test)")
     args = parser.parse_args()
     args.model = args.model or {"codex": "gpt-6-luna", "claude": "haiku", "ollama": "qwen3-experiment:4b"}[args.backend]
     args.codex = args.codex or Codex(args.model, backend=args.backend).executable
@@ -1136,6 +1144,8 @@ def main():
     for task in tasks:
         print(f"Preparing {task['id']}", flush=True)
         prepared = prepare_task(task, storage)
+        if args.editor_guidance:
+            prepared = dict(prepared, editor_guidance=args.editor_guidance.read_text())
         if args.action == "run":
             print(json.dumps(run_task(prepared, storage / "results" / task["id"], agent, categories_from_docs()), indent=2))
     if args.action == "run":

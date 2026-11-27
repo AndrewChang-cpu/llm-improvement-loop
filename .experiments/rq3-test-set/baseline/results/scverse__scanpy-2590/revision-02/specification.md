@@ -1,0 +1,165 @@
+# Aggregation via group-by in `sc.get`
+
+## Goals
+- Provide a public function named `aggregate`, exported from the `scanpy.get` package, that computes grouped summaries of an AnnData matrix (pseudobulking and plotting) and returns a new AnnData with one row per group.
+- Provide the same aggregation for a plain in-memory matrix (dense array or any scipy sparse matrix type), returning one array per requested aggregation.
+- Support four aggregations: `sum`, `mean`, `var` (sample variance by default), and `count_nonzero`, individually or together.
+- Let callers choose the source matrix (X, a layer, an obsm entry, or a varm entry), the grouping axis, an optional mask, and the variance degrees of freedom.
+
+## Scope
+In scope:
+- AnnData input, and dense array or scipy sparse matrix input of any sparse type (csr, csc, coo, lil, dok, and others), for all four aggregations on both axes.
+- Grouping by one column or a collection of columns of the grouping-axis annotation table.
+- Source selection among X, `layer`, `obsm`, and `varm`, with at most one of `layer`, `obsm`, `varm` given.
+- Masking by a boolean array or by the name of a boolean column; `dof` for variance.
+
+Out of scope (do not implement):
+- Weighted aggregation.
+- Keeping group combinations that do not occur in the data.
+- Passing a pandas Series directly as the grouping key.
+- Aggregations beyond the four above (for example min, max, std, nan-aware variants, mean of nonzero values).
+- Dask or out-of-core execution.
+- Renaming `count_nonzero`.
+
+## Assumptions
+- Groups are the combinations of grouping-column values that occur in the data.
+- The existing mask helper in `scanpy/get/get.py` and the shared utilities module `scanpy/_utils/__init__.py` are reused, not reimplemented.
+- Only numpy, pandas, anndata, and scipy.sparse are used, all already used by scanpy.
+
+## Terminology
+- **Grouping axis**: the axis whose annotation table holds the grouping columns. Axis 0 (`obs`) groups observations; axis 1 (`var`) groups variables. The aggregated matrix has one row per group along this axis.
+- **Feature axis**: the other axis. Its annotation table is carried into the output.
+- **Axis value**: 0 or `"obs"` selects axis 0; 1 or `"var"` selects axis 1. When not given, the axis is 1 if `varm` is provided and 0 otherwise.
+- **Aggregation name**: one of `count_nonzero`, `mean`, `sum`, `var`.
+- **Group label**: the values of the grouping columns for one group, joined with underscores in grouping-column order.
+- **Masked-out row**: a row along the grouping axis excluded by the mask. It still counts toward its group's size but contributes zero to sums and counts.
+
+## Workflows
+AnnData path, in this order:
+1. Resolve the axis. If not given, apply the default from Terminology. Any value other than 0, 1, `obs`, or `var` is rejected (see Error handling).
+2. If a mask is given, validate it with the existing mask helper against the grouping axis name. A string names a boolean column of that axis's annotation table. An array must be boolean with length equal to the grouping axis.
+3. If more than one of `layer`, `obsm`, `varm` is given, raise a TypeError.
+4. Select the source matrix so that its rows are always the grouping-axis items:
+   - `varm` given: require axis 1; use the varm entry without transposition.
+   - `obsm` given: require axis 0; use the obsm entry as-is.
+   - `layer` given: use the layer; transpose it if axis is 1.
+   - Otherwise use X; transpose it if axis is 1.
+5. Build group labels from the grouping columns of the grouping-axis table. Convert each column to a categorical with unused categories removed. Candidate groups are the cross product of the categories, with the first named column varying slowest. Keep only combinations that occur. Each label is the values joined with underscores. Store one combined categorical per row and the group-label table.
+6. Compute each requested aggregation on the source matrix (matrix path below), passing the mask and `dof`.
+7. Build the result AnnData: one layer per aggregation name, no X. For axis 0 the result has groups as rows and the source var table as its var. For axis 1 the result is transposed, so the source obs table is its obs and groups are its var.
+
+Matrix path (dense or sparse input, `by` is a categorical with one entry per row, no axis):
+- Build a membership matrix with one row per category and one column per input row. Entries are 1 for member rows, and 0 for masked-out rows when a mask is given.
+- Normalize `func` to a set of names; duplicates collapse. Names outside the allowed set are rejected.
+- `sum`: membership product with the data, returned as a dense array.
+- `count_nonzero`: membership product with the nonzero pattern of the data.
+- `mean`: sum divided by n, where n is the total number of rows in each category, including masked-out rows.
+- `var`: convert the membership-weighted sum of data and the membership-weighted sum of squared data to dense arrays first (squaring sparse data with the sparse element-wise power operation). Divide both by n to get the mean and the mean of squares. Then var = mean of squares minus mean squared. Apply the precision rule to the dense result. Only then, if `dof` is not zero, multiply by n / (n - `dof`) as a dense array operation.
+- If both `mean` and `var` are requested, compute the mean once and reuse it.
+- Categories with no rows are not filtered on this path.
+
+Pseudocode (describes the arithmetic; not code to copy):
+```
+for each group g:
+    n = number of rows in g, including masked-out rows
+    mean = (sum of masked values) / n
+    mean_sq = (sum of squared masked values) / n
+    var = mean_sq - mean * mean
+    precision = 2^43 if the source dtype is float64 else 2^21
+    if precision * var < mean * mean: var = 0
+    if dof != 0: var = var * n / (n - dof)      # dense multiply; 0 * infinity gives NaN when n == dof
+```
+
+Masked-out behavior: a group whose rows are all masked out is still reported, with zero sums, counts, mean, and variance.
+
+## Data model
+- Group-label table: index is the group label; one column per grouping column, each a categorical whose categories are the observed values of that column. Its row order matches the result rows.
+- Aggregation layers: keyed by aggregation name, one per requested name. Each is a numeric array with groups as rows and features as columns, before any axis-1 transposition. `count_nonzero` may stay sparse when the source is sparse; `sum`, `mean`, and `var` are dense.
+- The AnnData result has no X.
+- Feature annotations come from the source. For axis 0 (including obsm input) the var table is the source var table, with its names. For axis 1 (including varm input) the obs table is the source obs table. No synthetic feature names are generated.
+- The source AnnData is not modified.
+
+## API contracts
+- Public name: `aggregate`, exported from the `scanpy.get` package.
+- The AnnData form's first parameter is named `adata` and annotated as AnnData. The matrix forms' first parameter is named `data`. Callers may pass `adata=` by keyword for the AnnData form.
+- `by`: a name or collection of names of grouping columns (AnnData input); a categorical with one entry per row (matrix input). `by` and `func` are positional-or-keyword parameters.
+- `func`: one aggregation name or a collection of names.
+- Keyword-only parameters:
+  - `axis`: unset (default), 0, 1, `"obs"`, or `"var"`. Matrix input does not take it.
+  - `mask`: unset, a boolean array, or a string naming a boolean column of the grouping-axis table (string form only for AnnData input).
+  - `dof`: non-negative integer, default 1.
+  - `layer`, `obsm`, `varm`: optional string keys.
+- No other parameters (for example no dtype option).
+- Return: an AnnData for AnnData input; a mapping from aggregation name to array for matrix input.
+
+## Module architecture
+- Implementation in a new private module `scanpy/get/_aggregated.py`, exposed through the package initializer, which imports `aggregate` alongside the existing get functions and lists it in the package's public exports.
+- The module contains: the AnnData-level function; the matrix-level function registered through single dispatch for the dense array type and the scipy sparse matrix base type (all sparse subtypes, not only csr and csc); a helper object that holds the membership matrix and computes the moments; a helper that builds the membership matrix from codes and optional mask weights; a helper named `_combine_categories` that combines grouping columns into one categorical and label table.
+- The axis helper `_resolve_axis` lives in the shared utilities module `scanpy/_utils/__init__.py` and is used by the new module.
+- Mask validation reuses the existing helper in `scanpy/get/get.py`.
+- Dependency direction: the new module imports from `scanpy._utils` and the get module; the package initializer imports the new module; nothing imports upward.
+- The API documentation page for `get` lists `aggregate`.
+
+## Implementation constraints
+- Sparse sources stay sparse through the membership products only. Convert the products to dense arrays before any subtraction, precision comparison, or dof scaling in the variance path. Do not apply dof scaling to a sparse array, because implicit zeros would not become NaN.
+- Element-wise power of sparse data uses the sparse power operation, because `**` is unsupported for sparse matrices.
+- No Python loops over groups or rows; aggregation is a sparse membership product.
+- Transposition happens before aggregation (for axis 1 on X or a layer, not on varm) and on the result for AnnData output with axis 1.
+- The variance precision constant depends on the source dtype (float64 versus other).
+- No new third-party dependencies and no packaging changes.
+
+## Dependencies
+- Uses numpy, pandas (categoricals), anndata (AnnData construction and dense conversion utility), and scipy.sparse. No new packages.
+
+## Naming
+- The implementation module is private (leading underscore) and named `_aggregated`. The axis helper is the private function `_resolve_axis` in `scanpy._utils`. The label-combining helper is the private function `_combine_categories`.
+- Aggregation names are exactly `count_nonzero`, `mean`, `sum`, `var`.
+
+## Validation
+- Axis is validated by the axis helper after the default is applied. The helper compares values by equality against 0 and 1 and the strings `obs` and `var`, so numeric equivalents such as 1.0 are accepted.
+- Mask is validated by the existing mask helper (boolean dtype, name must exist, length must match the grouping axis).
+- Each function name must be one of the four names; duplicates are accepted and collapse.
+- `dof` must be non-negative.
+- At most one of `layer`, `obsm`, `varm` is accepted.
+- `varm` requires axis 1; `obsm` requires axis 0.
+
+## Error handling
+- Invalid axis value: ValueError; message is "`axis` must be either 0, 1, 'obs', or 'var', was" followed by the repr of the given value (for example 'foo').
+- Unknown function name: ValueError; message names the unknown names and lists the allowed names.
+- More than one of `layer`, `obsm`, `varm`: TypeError with message "Please only provide one (or none) of varm, obsm, or layer".
+- `varm` with axis other than 1: ValueError "varm can only be used when axis is 1".
+- `obsm` with axis other than 0: ValueError "obsm can only be used when axis is 0".
+- Mask errors come from the existing mask helper unchanged.
+- Check order is: axis, mask, source conflict, axis/source compatibility.
+
+## Documentation
+- Docstring follows the scanpy style of the other get functions (Params, Returns, Examples) and describes the axis forms, mask, `dof`, and output layers.
+- Every example in the docstring must run under the repository's doctest collection. Grouping columns and mask names in an example must belong to the table selected by the example's axis (obs for axis 0, var for axis 1).
+- The get API page lists `aggregate`.
+- The current development release-notes file gets one bullet in the existing bullet format: a function cross-reference, a PR reference tag, and author tags. Author tags must be real contributor names taken from the task's PR metadata; placeholder text such as "TBD" and guessed names are not allowed.
+
+## Reliability
+- Only observed group combinations are reported.
+- Masked-out rows contribute zero; masked-out groups are kept with zero aggregates; denominators are full group sizes including masked rows.
+- Constant groups have exactly zero variance by the precision rule.
+- When a group size equals `dof` (for example a singleton group with the default `dof` of 1), the variance is NaN, identically for dense input, sparse input, and the reference arithmetic. Do not special-case these groups.
+
+## Behavioral acceptance criteria
+- Default call on AnnData groups observations: result rows are groups, layers are keyed by requested names, X is absent, obs holds group columns as categoricals, var equals the source var.
+- Grouping over variables (`"var"` or 1) returns the transpose of the axis-0 result computed on the transposed input: obs equals source obs, var holds groups.
+- Mask given by column name and by boolean array give identical results; a fully masked group appears with zero sums.
+- Layer input with axis 1 uses the transposed layer; obsm input with axis 0 keeps the source var; varm input with the default axis matches the transposed result of the equivalent X computation.
+- Dense and sparse (any scipy sparse type) inputs give the same values for all four aggregations on both axes, including NaN positions for groups whose size equals `dof`.
+- Mean and variance match pandas groupby results within absolute tolerance 1e-5; count_nonzero matches the count of nonzero entries; constant groups give exactly zero variance.
+- Matrix input returns a mapping with one array per requested name, with rows per category.
+- Multi-column grouping reports only observed combinations, labeled with underscore-joined values.
+- Duplicate function names are accepted; unknown names are rejected.
+- Each error case in Error handling raises the stated type with the stated message.
+- `_resolve_axis` returns a pair of the integer axis and the axis name (for example 0 with "obs", 1 with "var"), so that unpacking it yields both values.
+
+## Test requirements
+- Add a test module `scanpy/tests/test_aggregated.py`, matching the implementation module name, parametrized over axis, array types, and metrics.
+- Reuse the shared test helpers instead of duplicating them: the array-type parametrization `ARRAY_TYPES_MEM` from `scanpy/testing/_pytest/params.py`, and the existing assertion and data helpers under `scanpy/testing`.
+- Cover: mask by name and by value give equal results; axis by string and by integer give equal results; layer, obsm, varm entries; the invalid-axis message; pandas comparison at 1e-5; the TypeError for conflicting sources; the axis/source mismatch errors; matrix dispatch; the `_resolve_axis` pair return; `_combine_categories` label output; the singleton-group NaN behavior for dense and sparse input.
+- The repository's signature-convention and doctest checks must pass for the new public function.
+
